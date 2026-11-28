@@ -1,1 +1,640 @@
 
+name: Build APK
+on:
+  workflow_dispatch:
+  push:
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: 17
+      - name: Write project files
+        run: |
+          cat > settings.gradle.kts << 'END_FILE_0'
+          pluginManagement { repositories { google(); mavenCentral(); gradlePluginPortal() } }
+          dependencyResolutionManagement { repositories { google(); mavenCentral() } }
+          rootProject.name = "ArabicSync"
+          include(":app")
+          END_FILE_0
+          cat > build.gradle.kts << 'END_FILE_1'
+          plugins {
+              id("com.android.application") version "8.5.2" apply false
+              id("org.jetbrains.kotlin.android") version "1.9.24" apply false
+          }
+          END_FILE_1
+          cat > gradle.properties << 'END_FILE_2'
+          android.useAndroidX=true
+          org.gradle.jvmargs=-Xmx2g
+          END_FILE_2
+          mkdir -p app
+          cat > app/build.gradle.kts << 'END_FILE_3'
+          plugins {
+              id("com.android.application")
+              id("org.jetbrains.kotlin.android")
+          }
+          android {
+              namespace = "app.arabicsync"
+              compileSdk = 34
+              defaultConfig {
+                  applicationId = "app.arabicsync"
+                  minSdk = 24
+                  targetSdk = 34
+                  versionCode = 1
+                  versionName = "1.0"
+              }
+              compileOptions {
+                  sourceCompatibility = JavaVersion.VERSION_17
+                  targetCompatibility = JavaVersion.VERSION_17
+              }
+              kotlinOptions { jvmTarget = "17" }
+          }
+          dependencies {
+              implementation("androidx.core:core-ktx:1.13.1")
+              implementation("androidx.media3:media3-exoplayer:1.4.1")
+              implementation("androidx.media3:media3-exoplayer-hls:1.4.1")
+              implementation("androidx.media3:media3-ui:1.4.1")
+          }
+          END_FILE_3
+          mkdir -p app/src/main
+          cat > app/src/main/AndroidManifest.xml << 'END_FILE_4'
+          <?xml version="1.0" encoding="utf-8"?>
+          <manifest xmlns:android="http://schemas.android.com/apk/res/android">
+              <uses-permission android:name="android.permission.INTERNET" />
+              <application
+                  android:label="مباراة بتعليق عربي"
+                  android:usesCleartextTraffic="true"
+                  android:supportsRtl="true"
+                  android:theme="@android:style/Theme.Material.NoActionBar">
+                  <activity
+                      android:name=".MainActivity"
+                      android:exported="true"
+                      android:configChanges="orientation|screenSize|keyboardHidden|smallestScreenSize|screenLayout"
+                      android:windowSoftInputMode="adjustResize">
+                      <intent-filter>
+                          <action android:name="android.intent.action.MAIN" />
+                          <category android:name="android.intent.category.LAUNCHER" />
+                      </intent-filter>
+                  </activity>
+              </application>
+          </manifest>
+          END_FILE_4
+          mkdir -p app/src/main/java/app/arabicsync
+          cat > app/src/main/java/app/arabicsync/Sync.kt << 'END_FILE_5'
+          @file:OptIn(UnstableApi::class)
+
+          package app.arabicsync
+
+          import androidx.annotation.OptIn
+          import androidx.media3.common.C
+          import androidx.media3.common.audio.AudioProcessor
+          import androidx.media3.common.audio.BaseAudioProcessor
+          import androidx.media3.common.util.UnstableApi
+          import java.nio.ByteBuffer
+          import java.nio.ByteOrder
+          import kotlin.math.ln
+          import kotlin.math.sqrt
+
+          /** Keeps a 20 ms loudness envelope of the audio that flows through a player. */
+          class Envelope {
+              class Snap(val v: FloatArray, val t0: Long, val dropped: Long)
+
+              private val bins = ArrayList<Float>()
+              private var dropped = 0L
+              private var t0 = 0L
+              private var spb = 960
+              private var acc = 0.0
+              private var n = 0
+
+              @Synchronized fun configure(rate: Int, channels: Int) {
+                  spb = maxOf(1, (rate * channels * 0.02).toInt()); acc = 0.0; n = 0
+              }
+
+              @Synchronized fun reset() {
+                  bins.clear(); dropped = 0; t0 = 0; acc = 0.0; n = 0
+              }
+
+              @Synchronized fun feed(b: ByteBuffer) {
+                  val s = b.order(ByteOrder.nativeOrder()).asShortBuffer()
+                  while (s.hasRemaining()) {
+                      val x = s.get() / 32768.0
+                      acc += x * x
+                      if (++n >= spb) {
+                          if (bins.isEmpty() && dropped == 0L) t0 = System.nanoTime()
+                          bins.add(sqrt(acc / n).toFloat())
+                          acc = 0.0; n = 0
+                          if (bins.size > 2000) { bins.removeAt(0); dropped++ }
+                      }
+                  }
+              }
+
+              @Synchronized fun snapshot(): Snap? =
+                  if (bins.size < 700) null else Snap(bins.toFloatArray(), t0, dropped)
+          }
+
+          class TapProcessor(private val env: Envelope) : BaseAudioProcessor() {
+              override fun onConfigure(inputAudioFormat: AudioProcessor.AudioFormat): AudioProcessor.AudioFormat {
+                  if (inputAudioFormat.encoding != C.ENCODING_PCM_16BIT)
+                      throw AudioProcessor.UnhandledAudioFormatException(inputAudioFormat)
+                  env.configure(inputAudioFormat.sampleRate, inputAudioFormat.channelCount)
+                  return inputAudioFormat
+              }
+
+              override fun queueInput(inputBuffer: ByteBuffer) {
+                  val n = inputBuffer.remaining()
+                  if (n == 0) return
+                  env.feed(inputBuffer.duplicate())
+                  val out = replaceOutputBuffer(n)
+                  out.put(inputBuffer)
+                  out.flip()
+              }
+          }
+
+          /** Delays the audio by up to 60 s using a ring buffer. */
+          class DelayProcessor : BaseAudioProcessor() {
+              @Volatile var delayMs = 0
+              private var ring = ByteArray(0)
+              private var w = 0
+              private var frame = 4
+              private var rate = 48000
+
+              override fun onConfigure(inputAudioFormat: AudioProcessor.AudioFormat): AudioProcessor.AudioFormat {
+                  if (inputAudioFormat.encoding != C.ENCODING_PCM_16BIT)
+                      throw AudioProcessor.UnhandledAudioFormatException(inputAudioFormat)
+                  frame = 2 * inputAudioFormat.channelCount
+                  rate = inputAudioFormat.sampleRate
+                  ring = ByteArray(rate * frame * 61)
+                  w = 0
+                  return inputAudioFormat
+              }
+
+              override fun queueInput(inputBuffer: ByteBuffer) {
+                  val n = inputBuffer.remaining()
+                  if (n == 0) return
+                  val size = ring.size
+                  val delayBytes = (delayMs.toLong() * rate / 1000).toInt() * frame
+                  val rs = (((w - delayBytes) % size) + size) % size
+                  val data = ByteArray(n)
+                  inputBuffer.get(data)
+                  for (i in 0 until n) ring[(w + i) % size] = data[i]
+                  w = (w + n) % size
+                  val out = replaceOutputBuffer(n)
+                  for (i in 0 until n) out.put(ring[(rs + i) % size])
+                  out.flip()
+              }
+
+              override fun onFlush() { w = 0; ring.fill(0) }
+              override fun onReset() { ring = ByteArray(0); w = 0 }
+          }
+
+          object Sync {
+              private fun norm(a: FloatArray): DoubleArray {
+                  val l = DoubleArray(a.size) { ln(a[it] + 1e-4) }
+                  val m = l.average()
+                  var s = 0.0
+                  for (x in l) s += (x - m) * (x - m)
+                  s = sqrt(s / l.size)
+                  if (s == 0.0) s = 1.0
+                  return DoubleArray(l.size) { (l[it] - m) / s }
+              }
+
+              /** Returns (lag in 20 ms bins, confidence). Positive lag = commentary is ahead of the picture. */
+              fun estimate(a: Envelope, v: Envelope): Pair<Int, Double>? {
+                  val sa = a.snapshot() ?: return null
+                  val sv = v.snapshot() ?: return null
+                  val base = minOf(sa.t0, sv.t0)
+                  val offA = Math.round((sa.t0 - base) / 20e6) + sa.dropped
+                  val offV = Math.round((sv.t0 - base) / 20e6) + sv.dropped
+                  val w1 = minOf(offA + sa.v.size, offV + sv.v.size)
+                  val n = minOf(1500L, w1 - maxOf(offA, offV)).toInt()
+                  if (n < 700) return null
+                  val w0 = w1 - n
+                  val ia = (w0 - offA).toInt()
+                  val iv = (w0 - offV).toInt()
+                  val x = norm(FloatArray(n) { sa.v[ia + it] })
+                  val y = norm(FloatArray(n) { sv.v[iv + it] })
+                  var best = -2.0
+                  var bl = 0
+                  val maxLag = minOf(1250, n - 400)
+                  for (lag in -500..maxLag) {
+                      var s = 0.0
+                      var c = 0
+                      for (i in 0 until n) {
+                          val j = i + lag
+                          if (j < 0 || j >= n) continue
+                          s += x[i] * y[j]; c++
+                      }
+                      s /= c
+                      if (s > best) { best = s; bl = lag }
+                  }
+                  return Pair(bl, best)
+              }
+          }
+          END_FILE_5
+          mkdir -p app/src/main/java/app/arabicsync
+          cat > app/src/main/java/app/arabicsync/MainActivity.kt << 'END_FILE_6'
+          @file:OptIn(UnstableApi::class)
+
+          package app.arabicsync
+
+          import android.app.Activity
+          import android.app.AlertDialog
+          import android.content.Context
+          import android.graphics.Typeface
+          import android.graphics.drawable.GradientDrawable
+          import android.os.Bundle
+          import android.os.Handler
+          import android.os.Looper
+          import android.text.InputType
+          import android.view.View
+          import android.view.ViewGroup
+          import android.view.WindowManager
+          import android.widget.AdapterView
+          import android.widget.ArrayAdapter
+          import android.widget.Button
+          import android.widget.EditText
+          import android.widget.LinearLayout
+          import android.widget.ListView
+          import android.widget.ScrollView
+          import android.widget.Spinner
+          import android.widget.Switch
+          import android.widget.TextView
+          import androidx.annotation.OptIn
+          import androidx.core.widget.doAfterTextChanged
+          import androidx.media3.common.AudioAttributes
+          import androidx.media3.common.C
+          import androidx.media3.common.MediaItem
+          import androidx.media3.common.PlaybackException
+          import androidx.media3.common.Player
+          import androidx.media3.common.audio.AudioProcessor
+          import androidx.media3.common.util.UnstableApi
+          import androidx.media3.datasource.DefaultHttpDataSource
+          import androidx.media3.exoplayer.DefaultRenderersFactory
+          import androidx.media3.exoplayer.ExoPlayer
+          import androidx.media3.exoplayer.audio.AudioSink
+          import androidx.media3.exoplayer.audio.DefaultAudioSink
+          import androidx.media3.exoplayer.source.DefaultMediaSourceFactory
+          import androidx.media3.ui.PlayerView
+          import org.json.JSONArray
+          import org.json.JSONObject
+          import java.net.HttpURLConnection
+          import java.net.URL
+          import java.net.URLEncoder
+          import java.text.SimpleDateFormat
+          import java.util.Date
+          import java.util.Locale
+          import kotlin.concurrent.thread
+          import kotlin.math.abs
+
+          class Ch(val name: String, val grp: String, val id: String)
+
+          class SyncRenderers(ctx: Context, private val procs: Array<AudioProcessor>) : DefaultRenderersFactory(ctx) {
+              override fun buildAudioSink(
+                  context: Context,
+                  enableFloatOutput: Boolean,
+                  enableAudioTrackPlaybackParams: Boolean
+              ): AudioSink =
+                  DefaultAudioSink.Builder(context)
+                      .setAudioProcessors(procs)
+                      .setEnableFloatOutput(false)
+                      .setEnableAudioTrackPlaybackParams(enableAudioTrackPlaybackParams)
+                      .build()
+          }
+
+          class MainActivity : Activity() {
+              companion object {
+                  const val UA = "VLC/3.0.18 LibVLC/3.0.18"
+                  val BG = 0xFF0B1511.toInt()
+                  val SURFACE = 0xFF16271E.toInt()
+                  val ACCENT = 0xFFF4B43C.toInt()
+                  val INK = 0xFFE9F1EA.toInt()
+                  val MUTED = 0xFF94A89C.toInt()
+                  val WARN = 0xFFF2A07A.toInt()
+                  const val MATCH = ViewGroup.LayoutParams.MATCH_PARENT
+                  const val WRAP = ViewGroup.LayoutParams.WRAP_CONTENT
+              }
+
+              private val main = Handler(Looper.getMainLooper())
+              private var base = ""
+              private var user = ""
+              private var pass = ""
+              private var all = listOf<Ch>()
+              private var shown = listOf<Ch>()
+              private var vCh: Ch? = null
+              private var aCh: Ch? = null
+              private var vPlayer: ExoPlayer? = null
+              private var aPlayer: ExoPlayer? = null
+              private val envV = Envelope()
+              private val envA = Envelope()
+              private val delayP = DelayProcessor()
+              private var autoOn = true
+              private var running = false
+              private val hist = ArrayList<Int>()
+              private var delayMs = 0
+              private var lastSeek = 0L
+              private val tsTried = HashSet<Char>()
+
+              private lateinit var pv: PlayerView
+              private lateinit var statusTv: TextView
+              private lateinit var delayTv: TextView
+              private lateinit var slotsTv: TextView
+              private lateinit var acctTv: TextView
+              private lateinit var goBtn: Button
+              private lateinit var connectBtn: Button
+              private lateinit var serverEt: EditText
+              private lateinit var userEt: EditText
+              private lateinit var passEt: EditText
+              private lateinit var searchEt: EditText
+              private lateinit var catSp: Spinner
+              private lateinit var listView: ListView
+              private lateinit var adapter: ArrayAdapter<String>
+              private lateinit var accountPanel: ScrollView
+              private lateinit var channelsPanel: LinearLayout
+
+              private fun dp(x: Int) = (x * resources.displayMetrics.density).toInt()
+              private fun round(c: Int, r: Int = 10) = GradientDrawable().apply { setColor(c); cornerRadius = dp(r).toFloat() }
+              private fun text(s: String, size: Float = 15f, bold: Boolean = false, color: Int = INK) =
+                  TextView(this).apply {
+                      text = s; textSize = size; setTextColor(color)
+                      if (bold) setTypeface(typeface, Typeface.BOLD)
+                  }
+
+              private fun btn(label: String, onClick: () -> Unit) = Button(this).apply {
+                  text = label; isAllCaps = false; setTextColor(INK); background = round(SURFACE)
+                  minHeight = dp(44); minimumHeight = dp(44)
+                  setOnClickListener { onClick() }
+              }
+
+              private fun et(hint: String) = EditText(this).apply {
+                  this.hint = hint; setTextColor(INK); setHintTextColor(MUTED); background = round(SURFACE)
+                  setPadding(dp(12), dp(10), dp(12), dp(10)); isSingleLine = true
+                  textDirection = View.TEXT_DIRECTION_LTR; textAlignment = View.TEXT_ALIGNMENT_VIEW_START
+              }
+
+              private fun lp(w: Int = MATCH, h: Int = WRAP, m: Int = 0, weight: Float = 0f) =
+                  LinearLayout.LayoutParams(w, h, weight).apply { setMargins(dp(m), dp(m), dp(m), dp(m)) }
+
+              override fun onCreate(b: Bundle?) {
+                  super.onCreate(b)
+                  window.addFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON)
+                  window.statusBarColor = BG
+                  window.navigationBarColor = BG
+                  val prefs = getSharedPreferences("p", Context.MODE_PRIVATE)
+
+                  val root = LinearLayout(this).apply {
+                      orientation = LinearLayout.VERTICAL; setBackgroundColor(BG)
+                      layoutDirection = View.LAYOUT_DIRECTION_RTL
+                  }
+                  pv = PlayerView(this)
+                  root.addView(pv, LinearLayout.LayoutParams(MATCH, resources.displayMetrics.widthPixels * 9 / 16))
+                  statusTv = text("جاهز. سجّل دخولك واختر القنوات.", 13f, color = MUTED)
+                  root.addView(statusTv, lp(m = 8))
+
+                  // sync controls
+                  val syncRow = LinearLayout(this).apply { orientation = LinearLayout.HORIZONTAL; gravity = android.view.Gravity.CENTER_VERTICAL }
+                  delayTv = text("تأخير التعليق: 0.0 ث", 17f, true, ACCENT)
+                  syncRow.addView(delayTv, lp(0, WRAP, 0, 1f))
+                  val autoSw = Switch(this).apply {
+                      text = "تلقائي"; setTextColor(INK); isChecked = true
+                      setOnCheckedChangeListener { _, on -> autoOn = on; hist.clear() }
+                  }
+                  syncRow.addView(autoSw)
+                  root.addView(syncRow, lp(m = 8))
+                  val nudge = LinearLayout(this).apply { orientation = LinearLayout.HORIZONTAL; layoutDirection = View.LAYOUT_DIRECTION_LTR }
+                  for ((label, d) in listOf("−1" to -1000, "−0.2" to -200, "+0.2" to 200, "+1" to 1000)) {
+                      nudge.addView(btn(label) { autoSw.isChecked = false; setDelay(delayMs + d) }, lp(0, WRAP, 3, 1f))
+                  }
+                  root.addView(nudge, lp(m = 5))
+
+                  // tabs
+                  val tabs = LinearLayout(this).apply { orientation = LinearLayout.HORIZONTAL }
+                  tabs.addView(btn("الحساب") { showPanel(true) }, lp(0, WRAP, 3, 1f))
+                  tabs.addView(btn("القنوات") { showPanel(false) }, lp(0, WRAP, 3, 1f))
+                  root.addView(tabs, lp(m = 5))
+
+                  // account panel
+                  val accBox = LinearLayout(this).apply { orientation = LinearLayout.VERTICAL; setPadding(dp(10), dp(6), dp(10), dp(6)) }
+                  serverEt = et("السيرفر  http://example.com:8080").apply { setText(prefs.getString("s", "")) }
+                  userEt = et("اسم المستخدم").apply { setText(prefs.getString("u", "")) }
+                  passEt = et("كلمة المرور").apply {
+                      inputType = InputType.TYPE_CLASS_TEXT or InputType.TYPE_TEXT_VARIATION_PASSWORD
+                      setText(prefs.getString("p", ""))
+                  }
+                  connectBtn = btn("اتصل وحمّل القنوات") { connect(prefs) }.apply { background = round(ACCENT); setTextColor(0xFF1A1100.toInt()) }
+                  acctTv = text("", 14f, color = MUTED)
+                  accBox.addView(serverEt, lp(m = 4)); accBox.addView(userEt, lp(m = 4)); accBox.addView(passEt, lp(m = 4))
+                  accBox.addView(connectBtn, lp(m = 4)); accBox.addView(acctTv, lp(m = 4))
+                  accountPanel = ScrollView(this).apply { addView(accBox) }
+                  root.addView(accountPanel, lp(MATCH, 0, 0, 1f))
+
+                  // channels panel
+                  channelsPanel = LinearLayout(this).apply { orientation = LinearLayout.VERTICAL; visibility = View.GONE; setPadding(dp(10), dp(4), dp(10), dp(4)) }
+                  slotsTv = text("", 13.5f, color = MUTED)
+                  catSp = Spinner(this)
+                  searchEt = et("ابحث عن قناة").apply { textDirection = View.TEXT_DIRECTION_RTL }
+                  adapter = ArrayAdapter(this, android.R.layout.simple_list_item_1, ArrayList<String>())
+                  listView = ListView(this).apply { this.adapter = this@MainActivity.adapter; divider = null }
+                  channelsPanel.addView(slotsTv, lp(m = 3)); channelsPanel.addView(catSp, lp(m = 3))
+                  channelsPanel.addView(searchEt, lp(m = 3)); channelsPanel.addView(listView, lp(MATCH, 0, 3, 1f))
+                  root.addView(channelsPanel, lp(MATCH, 0, 0, 1f))
+                  refreshSlots()
+
+                  catSp.onItemSelectedListener = object : AdapterView.OnItemSelectedListener {
+                      override fun onItemSelected(p: AdapterView<*>?, v: View?, pos: Int, id: Long) = refresh()
+                      override fun onNothingSelected(p: AdapterView<*>?) {}
+                  }
+                  searchEt.doAfterTextChanged { refresh() }
+                  listView.setOnItemClickListener { _, _, pos, _ ->
+                      val c = shown[pos]
+                      AlertDialog.Builder(this).setTitle(c.name)
+                          .setItems(arrayOf("قناة الصورة", "قناة التعليق العربي")) { _, w ->
+                              if (w == 0) vCh = c else aCh = c
+                              refreshSlots()
+                          }.show()
+                  }
+
+                  goBtn = btn("شغّل المباراة") { if (running) stopPlay("وقف.") else startPlay() }
+                      .apply { background = round(ACCENT); setTextColor(0xFF1A1100.toInt()); textSize = 17f }
+                  root.addView(goBtn, lp(MATCH, dp(54), 8))
+                  setContentView(root)
+              }
+
+              private fun status(t: String) { statusTv.text = t }
+              private fun showPanel(acc: Boolean) {
+                  accountPanel.visibility = if (acc) View.VISIBLE else View.GONE
+                  channelsPanel.visibility = if (acc) View.GONE else View.VISIBLE
+              }
+
+              private fun refreshSlots() {
+                  slotsTv.text = "الصورة: ${vCh?.name ?: "لم تُختر"}\nالتعليق: ${aCh?.name ?: "لم تُختر"}\nاضغط على قناة لتحديد دورها."
+              }
+
+              private fun refresh() {
+                  val q = searchEt.text.toString().trim().lowercase()
+                  val pos = catSp.selectedItemPosition
+                  val cat = catSp.selectedItem?.toString() ?: ""
+                  shown = all.filter { (pos <= 0 || it.grp == cat) && (q.isEmpty() || it.name.lowercase().contains(q)) }.take(300)
+                  adapter.clear()
+                  adapter.addAll(shown.map { it.name + if (it.grp.isNotEmpty()) "\n" + it.grp else "" })
+                  adapter.notifyDataSetChanged()
+              }
+
+              // ---------- Xtream ----------
+              private fun enc(s: String) = URLEncoder.encode(s, "UTF-8")
+              private fun get(u: String): String {
+                  val c = URL(u).openConnection() as HttpURLConnection
+                  c.connectTimeout = 15000; c.readTimeout = 60000
+                  c.setRequestProperty("User-Agent", UA)
+                  return c.inputStream.bufferedReader().use { it.readText() }
+              }
+
+              private fun connect(prefs: android.content.SharedPreferences) {
+                  var s = serverEt.text.toString().trim()
+                  user = userEt.text.toString().trim(); pass = passEt.text.toString()
+                  if (s.isEmpty() || user.isEmpty() || pass.isEmpty()) { status("عبّي السيرفر واليوزر والباسورد."); return }
+                  if (!s.startsWith("http", true)) s = "http://$s"
+                  base = try { URL(s).let { "${it.protocol}://${it.host}" + if (it.port > 0) ":${it.port}" else "" } } catch (e: Exception) { status("رابط السيرفر غير صحيح."); return }
+                  prefs.edit().putString("s", s).putString("u", user).putString("p", pass).apply()
+                  connectBtn.isEnabled = false; status("جاري الاتصال…")
+                  thread {
+                      try {
+                          val api = "$base/player_api.php?username=${enc(user)}&password=${enc(pass)}"
+                          val ui = JSONObject(get(api)).optJSONObject("user_info")
+                          if (ui == null || ui.optInt("auth", 0) == 0) throw IllegalStateException("auth")
+                          val cats = JSONArray(get("$api&action=get_live_categories"))
+                          val map = HashMap<String, String>()
+                          for (i in 0 until cats.length()) cats.getJSONObject(i).let { map[it.optString("category_id")] = it.optString("category_name") }
+                          val st = JSONArray(get("$api&action=get_live_streams"))
+                          val list = ArrayList<Ch>(st.length())
+                          for (i in 0 until st.length()) st.getJSONObject(i).let {
+                              list.add(Ch(it.optString("name"), map[it.optString("category_id")] ?: "", it.optString("stream_id")))
+                          }
+                          runOnUiThread { onLoaded(list, ui) }
+                      } catch (e: Exception) {
+                          runOnUiThread {
+                              connectBtn.isEnabled = true
+                              status(if (e.message == "auth") "اليوزر أو الباسورد غلط، أو الاشتراك غير فعّال." else "فشل الاتصال: ${e.message}")
+                          }
+                      }
+                  }
+              }
+
+              private fun onLoaded(list: List<Ch>, ui: JSONObject) {
+                  connectBtn.isEnabled = true
+                  all = list
+                  val names = ArrayList<String>().apply { add("كل الفئات"); addAll(list.map { it.grp }.filter { it.isNotEmpty() }.distinct().sorted()) }
+                  catSp.adapter = ArrayAdapter(this, android.R.layout.simple_spinner_dropdown_item, names)
+                  refresh()
+                  val max = ui.optInt("max_connections", 0)
+                  val exp = ui.optLong("exp_date", 0)
+                  val expText = if (exp > 0) SimpleDateFormat("yyyy-MM-dd", Locale.US).format(Date(exp * 1000)) else "بدون انتهاء"
+                  acctTv.text = "الحالة: ${ui.optString("status")}\nينتهي: $expText\nالاتصالات: ${ui.optInt("active_cons", 0)} من $max" +
+                      if (max in 1..1) "\nتنبيه: اشتراكك يسمح باتصال واحد، والتطبيق يحتاج اتصالين." else ""
+                  status("تم تحميل ${list.size} قناة.")
+                  showPanel(false)
+              }
+
+              // ---------- playback ----------
+              private fun url(c: Ch, ext: String) = "$base/live/${enc(user)}/${enc(pass)}/${c.id}.$ext"
+
+              private fun buildPlayer(procs: Array<AudioProcessor>): ExoPlayer {
+                  val http = DefaultHttpDataSource.Factory().setUserAgent(UA).setAllowCrossProtocolRedirects(true)
+                  return ExoPlayer.Builder(this, SyncRenderers(this, procs))
+                      .setMediaSourceFactory(DefaultMediaSourceFactory(this).setDataSourceFactory(http)).build()
+              }
+
+              private fun listener(p: ExoPlayer, c: Ch, tag: Char) = object : Player.Listener {
+                  override fun onPlayerError(error: PlaybackException) {
+                      if (tsTried.add(tag)) {
+                          p.setMediaItem(MediaItem.fromUri(url(c, "ts"))); p.prepare(); p.playWhenReady = true
+                          status("جرّبت صيغة ثانية للقناة…")
+                      } else status("ما كدرت أشغّل القناة: ${error.errorCodeName}")
+                  }
+              }
+
+              private fun startPlay() {
+                  val v = vCh; val a = aCh
+                  if (v == null || a == null || base.isEmpty()) { status("اختر قناة الصورة وقناة التعليق أول."); return }
+                  stopPlay(null)
+                  tsTried.clear(); hist.clear(); envV.reset(); envA.reset(); lastSeek = 0
+                  val vp = buildPlayer(arrayOf(TapProcessor(envV)))
+                  vp.volume = 0f
+                  vp.addListener(listener(vp, v, 'v'))
+                  vp.setMediaItem(MediaItem.fromUri(url(v, "m3u8"))); vp.prepare(); vp.playWhenReady = true
+                  pv.player = vp; vPlayer = vp
+                  val ap = buildPlayer(arrayOf(TapProcessor(envA), delayP))
+                  ap.setAudioAttributes(AudioAttributes.Builder().setUsage(C.USAGE_MEDIA).setContentType(C.AUDIO_CONTENT_TYPE_MOVIE).build(), true)
+                  ap.addListener(listener(ap, a, 'a'))
+                  ap.setMediaItem(MediaItem.fromUri(url(a, "m3u8"))); ap.prepare(); ap.playWhenReady = true
+                  aPlayer = ap
+                  running = true
+                  goBtn.text = "وقّف"
+                  status("جاري التشغيل. المزامنة التلقائية تبدي بعد حوالي ١٥ ثانية.")
+                  main.postDelayed(tick, 5000)
+              }
+
+              private fun stopPlay(msg: String?) {
+                  main.removeCallbacks(tick)
+                  pv.player = null
+                  vPlayer?.release(); aPlayer?.release(); vPlayer = null; aPlayer = null
+                  running = false
+                  if (::goBtn.isInitialized) goBtn.text = "شغّل المباراة"
+                  if (msg != null) status(msg)
+              }
+
+              override fun onDestroy() { stopPlay(null); super.onDestroy() }
+
+              // ---------- sync ----------
+              private val tick = object : Runnable {
+                  override fun run() {
+                      if (!running) return
+                      if (autoOn && System.currentTimeMillis() - lastSeek > 25000) {
+                          thread {
+                              val r = Sync.estimate(envA, envV)
+                              main.post { if (running) applySync(r) }
+                          }
+                      }
+                      main.postDelayed(this, 4000)
+                  }
+              }
+
+              private fun applySync(r: Pair<Int, Double>?) {
+                  if (r == null) { status("أجمع بيانات الصوت من القناتين…"); return }
+                  val pct = (r.second * 100).toInt()
+                  if (r.second < 0.25) { hist.clear(); status("أدوّر على تطابق بين الصوتين. الثقة $pct%"); return }
+                  hist.add(r.first); if (hist.size > 3) hist.removeAt(0)
+                  val d = hist.sorted()[hist.size / 2] * 20
+                  if (d >= 0) {
+                      if (hist.size >= 2 && abs(d - delayMs) > 150) setDelay(d)
+                      status("متزامن. الثقة $pct%")
+                  } else {
+                      val p = vPlayer
+                      if (p != null && -d >= 300 && -d <= 45000 && hist.size >= 2) {
+                          lastSeek = System.currentTimeMillis()
+                          try {
+                              p.seekTo(maxOf(0L, p.currentPosition + d))
+                              envV.reset(); hist.clear()
+                              status("التعليق متأخر ${"%.1f".format(-d / 1000.0)} ث، أخّرت الصورة لتطابقه.")
+                          } catch (e: Exception) { status("ما كدرت أأخّر الصورة.") }
+                      }
+                  }
+              }
+
+              private fun setDelay(ms: Int) {
+                  delayMs = ms.coerceIn(0, 60000)
+                  delayP.delayMs = delayMs
+                  delayTv.text = "تأخير التعليق: %.1f ث".format(delayMs / 1000.0)
+              }
+          }
+          END_FILE_6
+      - uses: gradle/actions/setup-gradle@v4
+        with:
+          gradle-version: 8.7
+      - name: Build
+        run: gradle assembleDebug --no-daemon
+      - uses: actions/upload-artifact@v4
+        with:
+          name: ArabicSync-APK
+          path: app/build/outputs/apk/debug/app-debug.apk
